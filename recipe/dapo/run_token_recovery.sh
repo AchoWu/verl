@@ -1,5 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
+trap '
+    echo ""
+    echo "============================================================"
+    echo "[$(date "+%F %T")] Script exiting, start GPU occupation..."
+    echo "============================================================"
+    python /group/40143/howu/verl/test_gpu.py
+' EXIT INT TERM
+
 
 # Run all three groups by default. Use all to pass the same Hydra overrides to every group.
 # DAPO_PARQUET and MODEL_PATH may point to existing files on an offline server.
@@ -76,15 +84,3 @@ for group in "${groups[@]}"; do
         trainer.test_freq=10 trainer.save_freq=10 trainer.total_epochs=50 trainer.total_training_steps=100 \
         "$@"
 done
-
-# Hydra can exit successfully after printing configuration or help without training.
-for arg in "$@"; do
-    case "$arg" in
-        --cfg|--cfg=*|-c|-c?*|--help|-h|--hydra-help|--info|--info=*|-i|-i?*|--version|--shell-completion|-sc)
-            exit 0 ;;
-    esac
-done
-
-hold_script=${GPU_HOLD_SCRIPT:-/group/40143/howu/verl/test_gpu.py}
-echo "[$(date '+%F %T')] Training completed. Starting $hold_script"
-exec python "$hold_script"
