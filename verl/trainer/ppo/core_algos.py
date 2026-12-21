@@ -881,6 +881,12 @@ def compute_policy_loss(
     return pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower
 
 
+TOKEN_RECOVERY_LOSSES = ("token_recovery_baseline", "token_recovery_clipped", "token_recovery_detach")
+
+
+@register_policy_loss("token_recovery_baseline")
+@register_policy_loss("token_recovery_clipped")
+@register_policy_loss("token_recovery_detach")
 @register_policy_loss("vanilla")  # type: ignore[arg-type]
 def compute_policy_loss_vanilla(
     old_log_prob: torch.Tensor,
@@ -890,6 +896,7 @@ def compute_policy_loss_vanilla(
     loss_agg_mode: str = "token-mean",
     config: Optional[DictConfig | AlgoConfig] = None,
     rollout_is_weights: torch.Tensor | None = None,
+    clip_counts: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Compute the clipped policy objective and related metrics for PPO.
@@ -958,6 +965,30 @@ def compute_policy_loss_vanilla(
     )
 
     pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
+
+    mode = config.get("policy_loss", {}).get("loss_mode", "vanilla")
+    if mode == "token_recovery_clipped" or clip_counts is not None:
+        positive_upper = (advantages > 0) & (ratio > 1 + cliprange_high)
+        negative_lower = (advantages < 0) & (ratio < 1 - cliprange_low)
+        if clip_counts is not None:
+            valid = response_mask.bool()
+            dual_clip = (advantages < 0) & (clip_pg_losses1 > pg_losses3)
+            clip_counts.add_(
+                torch.stack(
+                    [
+                        valid.sum(),
+                        (valid & positive_upper).sum(),
+                        (valid & negative_lower).sum(),
+                        (valid & dual_clip).sum(),
+                    ]
+                )
+            )
+    if mode == "token_recovery_clipped":
+        recovery = -advantages * (log_prob - log_prob.detach())
+        pg_losses = pg_losses + torch.where(positive_upper | negative_lower, recovery, 0.0)
+    elif mode == "token_recovery_detach":
+        # The policy ratio is one in forward. All clipping diagnostics above use the fixed old log-probs.
+        pg_losses = -advantages * torch.exp(log_prob - log_prob.detach())
 
     # Apply rollout importance sampling weights if provided
     if rollout_is_weights is not None:

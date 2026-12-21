@@ -98,6 +98,7 @@ class RolloutConfig(BaseConfig):
     name: Optional[str] = MISSING
     mode: str = "sync"
     skip_tokenizer_init: bool = True
+    seed: int = 0
 
     temperature: float = 1.0
     top_k: int = -1

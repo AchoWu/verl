@@ -27,7 +27,7 @@ from torch.distributed.tensor import DTensor
 
 import verl.utils.torch_functional as verl_F
 from verl import DataProto
-from verl.trainer.ppo.core_algos import agg_loss, get_policy_loss_fn, kl_penalty
+from verl.trainer.ppo.core_algos import TOKEN_RECOVERY_LOSSES, agg_loss, get_policy_loss_fn, kl_penalty
 from verl.utils.attention_utils import index_first_axis, pad_input, rearrange, unpad_input
 from verl.utils.device import get_device_id, get_device_name
 from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
@@ -388,10 +388,13 @@ class DataParallelPPOActor(BasePPOActor):
         mini_batches = data.split(self.config.ppo_mini_batch_size)
 
         on_policy = len(mini_batches) == 1 and self.config.ppo_epochs == 1
+        loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
+        log_recovery = loss_mode in TOKEN_RECOVERY_LOSSES
 
         metrics = {}
         for _ in range(self.config.ppo_epochs):
             for batch_idx, mini_batch in enumerate(mini_batches):
+                clip_counts = torch.zeros(4, device=get_device_id(), dtype=torch.int64) if log_recovery else None
                 if self.config.use_dynamic_bsz:
                     max_token_len = self.config.ppo_max_token_len_per_gpu * self.ulysses_sequence_parallel_size
                     micro_batches, _ = prepare_dynamic_batch(mini_batch, max_token_len=max_token_len)
@@ -427,12 +430,8 @@ class DataParallelPPOActor(BasePPOActor):
                         model_inputs, temperature=temperature, calculate_entropy=calculate_entropy
                     )
 
-                    if on_policy:
+                    if on_policy and not log_recovery:
                         old_log_prob = log_prob.detach()
-                    else:
-                        old_log_prob = model_inputs["old_log_probs"]
-
-                    loss_mode = self.config.policy_loss.get("loss_mode", "vanilla")
                     # vanilla -> verl.trainer.ppo.core_algos.compute_policy_loss_vanilla
 
                     # Extract pre-computed rollout importance sampling weights if present
@@ -457,6 +456,7 @@ class DataParallelPPOActor(BasePPOActor):
                         loss_agg_mode=loss_agg_mode,
                         config=self.config,
                         rollout_is_weights=rollout_is_weights,
+                        **({"clip_counts": clip_counts} if log_recovery else {}),
                     )
 
                     if entropy_coeff != 0:
@@ -498,6 +498,12 @@ class DataParallelPPOActor(BasePPOActor):
 
                 grad_norm = self._optimizer_step()
                 mini_batch_metrics = {"actor/grad_norm": grad_norm.detach().item()}
+                if clip_counts is not None:
+                    torch.distributed.all_reduce(clip_counts)
+                    total, upper, lower, dual = clip_counts.tolist()
+                    prefix = f"actor/mini_batch_{batch_idx + 1}"
+                    for name, count in (("positive_upper", upper), ("negative_lower", lower), ("dual_clip", dual)):
+                        mini_batch_metrics[f"{prefix}/{name}_frac"] = count / max(total, 1)
                 append_to_dict(metrics, mini_batch_metrics)
         self.actor_optimizer.zero_grad()
         return metrics
