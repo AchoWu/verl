@@ -24,8 +24,8 @@ data_options=()
 profile=$algo
 case "$algo" in
     dapo)
-        # Keep checkpoints from the previous, smaller DAPO schedule separate.
-        profile=dapo-demo
+        # Use a separate checkpoint directory for the 64-prompt training batch.
+        profile=dapo-batch64
         data_options=(--keep-train-rows)
         nodes=${NNODES:-1}
         world_size=$((nodes * gpus))
@@ -35,8 +35,8 @@ case "$algo" in
         elif (( world_size % 2 == 0 )); then parallel=2
         fi
         options=(
-            data.train_batch_size=512 data.gen_batch_size=1536 data.truncation=left
-            actor_rollout_ref.actor.ppo_mini_batch_size=32 actor_rollout_ref.rollout.n=16
+            data.train_batch_size=64 data.gen_batch_size=192 data.truncation=left
+            actor_rollout_ref.actor.ppo_mini_batch_size=4 actor_rollout_ref.rollout.n=16
             algorithm.filter_groups.enable=True algorithm.kl_ctrl.kl_coef=0.0
             actor_rollout_ref.actor.use_kl_loss=False actor_rollout_ref.actor.kl_loss_coef=0.0
             actor_rollout_ref.actor.clip_ratio_high=0.28
