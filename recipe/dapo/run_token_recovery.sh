@@ -18,31 +18,72 @@ case "${1:-all}" in
 esac
 if (( $# )); then shift; fi
 algo=${ALGO:-dapo}
+seed=${TRAIN_SEED:-1}
+gpus=${NGPUS:-8}
+data_options=()
+profile=$algo
 case "$algo" in
-    dapo) filter=True; clip_high=0.28; overlong=True; kl_loss=False; gen_batch=128 ;;
-    grpo) filter=False; clip_high=0.20; overlong=False; kl_loss=True; gen_batch=64 ;;
+    dapo)
+        # Keep checkpoints from the previous, smaller DAPO schedule separate.
+        profile=dapo-demo
+        data_options=(--keep-train-rows)
+        nodes=${NNODES:-1}
+        world_size=$((nodes * gpus))
+        # This model has 12 attention heads. Both SP and TP must divide the world size.
+        parallel=1
+        if (( world_size % 4 == 0 )); then parallel=4
+        elif (( world_size % 2 == 0 )); then parallel=2
+        fi
+        options=(
+            data.train_batch_size=512 data.gen_batch_size=1536 data.truncation=left
+            actor_rollout_ref.actor.ppo_mini_batch_size=32 actor_rollout_ref.rollout.n=16
+            algorithm.filter_groups.enable=True algorithm.kl_ctrl.kl_coef=0.0
+            actor_rollout_ref.actor.use_kl_loss=False actor_rollout_ref.actor.kl_loss_coef=0.0
+            actor_rollout_ref.actor.clip_ratio_high=0.28
+            actor_rollout_ref.actor.optim.lr_warmup_steps=10 actor_rollout_ref.actor.optim.weight_decay=0.1
+            actor_rollout_ref.actor.fsdp_config.param_offload=True actor_rollout_ref.actor.fsdp_config.optimizer_offload=True
+            actor_rollout_ref.ref.fsdp_config.param_offload=True
+            actor_rollout_ref.actor.ulysses_sequence_parallel_size="$parallel"
+            actor_rollout_ref.ref.ulysses_sequence_parallel_size="$parallel"
+            actor_rollout_ref.rollout.tensor_model_parallel_size="$parallel" actor_rollout_ref.rollout.gpu_memory_utilization=0.80
+            actor_rollout_ref.rollout.val_kwargs.do_sample=True actor_rollout_ref.rollout.val_kwargs.temperature=1.0
+            actor_rollout_ref.rollout.val_kwargs.top_p=0.7 +actor_rollout_ref.rollout.val_kwargs.seed="${EVAL_SEED:-42}"
+            reward_model.overlong_buffer.enable=True reward_model.overlong_buffer.len=4096
+            trainer.nnodes="$nodes" trainer.test_freq=5 trainer.save_freq=5 trainer.total_epochs=1
+        )
+        ;;
+    grpo)
+        options=(
+            data.train_batch_size=64 data.gen_batch_size=64 data.val_batch_size=32 data.filter_overlong_prompts=True
+            data.truncation=error actor_rollout_ref.actor.ppo_mini_batch_size=16 actor_rollout_ref.rollout.n=8
+            algorithm.filter_groups.enable=False actor_rollout_ref.actor.use_kl_loss=True
+            actor_rollout_ref.actor.kl_loss_coef=0.001 actor_rollout_ref.actor.kl_loss_type=low_var_kl
+            actor_rollout_ref.actor.clip_ratio_high=0.20 actor_rollout_ref.rollout.tensor_model_parallel_size=1
+            actor_rollout_ref.rollout.gpu_memory_utilization=0.60 actor_rollout_ref.rollout.val_kwargs.do_sample=False
+            reward_model.overlong_buffer.enable=False reward_model.overlong_buffer.len=1024
+            trainer.nnodes=1 trainer.test_freq=10 trainer.save_freq=10 trainer.total_epochs=50 trainer.total_training_steps=100
+        )
+        ;;
     *) echo "ALGO must be dapo or grpo" >&2; exit 2 ;;
 esac
 
 cd "$(dirname "$0")/../.."
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export PYTHONUNBUFFERED=1
-seed=${TRAIN_SEED:-1}
-gpus=${NGPUS:-8}
 run_root=${RUN_ROOT:-"$HOME/verl-runs/token-recovery"}
 data_root=${DATA_DIR:-"$HOME/data/dapo-token-recovery"}
 prepare_args=(--output-dir "$data_root" --split-seed "${SPLIT_SEED:-42}" --holdout-size "${HOLDOUT_SIZE:-512}")
 if [[ -n "${DAPO_PARQUET:-}" ]]; then
     prepare_args+=(--source "$DAPO_PARQUET")
 fi
-split=$(python -m recipe.dapo.prepare_token_recovery_data "${prepare_args[@]}")
+split=$(python -m recipe.dapo.prepare_token_recovery_data "${prepare_args[@]}" "${data_options[@]}")
 for group in "${groups[@]}"; do
     case "$group" in
         A) loss_mode=token_recovery_baseline ;;
         C) loss_mode=token_recovery_detach ;;
         B) loss_mode=token_recovery_clipped ;;
     esac
-    name="${algo}-r1-distill-1.5b-${group}-seed${seed}"
+    name="${profile}-r1-distill-1.5b-${group}-seed${seed}"
     echo "Starting $name with data from $split"
     mkdir -p "$run_root/$name"
     # FileLogger opens a new file for each launch, including when resuming a checkpoint.
@@ -53,34 +94,27 @@ for group in "${groups[@]}"; do
         "data.train_files=['$split/train.parquet']" \
         "data.val_files=['$split/holdout.parquet']" \
         data.max_prompt_length=2048 data.max_response_length=8192 \
-        data.filter_overlong_prompts=True data.truncation=error \
-        data.train_batch_size=64 data.gen_batch_size="$gen_batch" data.val_batch_size=32 \
         data.shuffle=True +data.seed="$seed" data.validation_shuffle=False \
         algorithm.adv_estimator=grpo algorithm.use_kl_in_reward=False \
-        algorithm.filter_groups.enable="$filter" algorithm.filter_groups.metric=acc \
+        algorithm.filter_groups.metric=acc \
         algorithm.filter_groups.max_num_gen_batches=10 \
         actor_rollout_ref.model.path="${MODEL_PATH:-deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B}" \
         actor_rollout_ref.model.use_remove_padding=True actor_rollout_ref.model.enable_gradient_checkpointing=True \
         actor_rollout_ref.actor.policy_loss.loss_mode="$loss_mode" \
-        actor_rollout_ref.actor.ppo_mini_batch_size=16 actor_rollout_ref.actor.ppo_epochs=1 \
+        actor_rollout_ref.actor.ppo_epochs=1 \
         actor_rollout_ref.actor.use_dynamic_bsz=True actor_rollout_ref.actor.ppo_max_token_len_per_gpu=10240 \
         actor_rollout_ref.actor.optim.lr=1e-6 actor_rollout_ref.actor.entropy_coeff=0 \
-        actor_rollout_ref.actor.use_kl_loss="$kl_loss" actor_rollout_ref.actor.kl_loss_type=low_var_kl \
-        actor_rollout_ref.actor.kl_loss_coef=0.001 actor_rollout_ref.actor.loss_agg_mode=token-mean \
-        actor_rollout_ref.actor.clip_ratio_low=0.2 actor_rollout_ref.actor.clip_ratio_high="$clip_high" \
+        actor_rollout_ref.actor.loss_agg_mode=token-mean actor_rollout_ref.actor.clip_ratio_low=0.2 \
         actor_rollout_ref.actor.clip_ratio_c=10.0 \
         actor_rollout_ref.rollout.name=vllm actor_rollout_ref.rollout.mode=sync \
-        +actor_rollout_ref.rollout.seed="$seed" actor_rollout_ref.rollout.tensor_model_parallel_size=1 \
-        actor_rollout_ref.rollout.n=8 actor_rollout_ref.rollout.temperature=1.0 \
+        +actor_rollout_ref.rollout.seed="$seed" actor_rollout_ref.rollout.temperature=1.0 \
         actor_rollout_ref.rollout.top_p=1.0 actor_rollout_ref.rollout.top_k=-1 \
         actor_rollout_ref.rollout.max_model_len=10240 actor_rollout_ref.rollout.max_num_batched_tokens=10240 \
-        actor_rollout_ref.rollout.gpu_memory_utilization=0.60 \
-        actor_rollout_ref.rollout.val_kwargs.do_sample=False actor_rollout_ref.rollout.val_kwargs.n=1 \
-        reward_model.reward_manager=dapo reward_model.overlong_buffer.enable="$overlong" \
-        reward_model.overlong_buffer.len=1024 reward_model.overlong_buffer.penalty_factor=1.0 \
+        actor_rollout_ref.rollout.val_kwargs.n=1 \
+        reward_model.reward_manager=dapo reward_model.overlong_buffer.penalty_factor=1.0 \
         trainer.logger='["console","file"]' trainer.project_name=token-grad-recovery \
         trainer.experiment_name="$name" trainer.default_local_dir="$run_root/$name/checkpoints" \
-        trainer.nnodes=1 trainer.n_gpus_per_node="$gpus" trainer.val_before_train=True \
-        trainer.test_freq=10 trainer.save_freq=10 trainer.total_epochs=50 trainer.total_training_steps=100 \
+        trainer.n_gpus_per_node="$gpus" trainer.val_before_train=True \
+        "${options[@]}" \
         "$@"
 done

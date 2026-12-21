@@ -8,12 +8,13 @@ import tempfile
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 DAPO_REVISION = "65877096c24ffa7abc4e4fa5edb95cf3413a5674"
 
 
-def prepare_split(source: Path, destination: Path, holdout_size: int, seed: int):
+def prepare_split(source: Path, destination: Path, holdout_size: int, seed: int, keep_train_rows: bool = False):
     parquet = pq.ParquetFile(source)
     questions = {}
     conflicts = set()
@@ -31,12 +32,24 @@ def prepare_split(source: Path, destination: Path, holdout_size: int, seed: int)
     if not 0 < holdout_size < len(ordered):
         raise ValueError(f"holdout-size must be between 1 and {len(ordered) - 1}")
     random.Random(seed).shuffle(ordered)
-    for name, keys in (("holdout", ordered[:holdout_size]), ("train", ordered[holdout_size:])):
-        table = pa.Table.from_pylist([questions[k] for k in keys], schema=parquet.schema_arrow)
-        pq.write_table(table, destination / f"{name}.parquet")
+    holdout = ordered[:holdout_size]
+    schema = parquet.schema_arrow
+    pq.write_table(
+        pa.Table.from_pylist([questions[k] for k in holdout], schema=schema), destination / "holdout.parquet"
+    )
+    train_path = destination / "train.parquet"
+    if keep_train_rows:
+        # DAPO samples rows. Route every copy of a held-out question away from training.
+        held_out_questions = pa.array(holdout)
+        with pq.ParquetWriter(train_path, schema) as writer:
+            for batch in parquet.iter_batches(batch_size=32768):
+                prompts = pc.list_element(batch.column("prompt"), 0).field("content")
+                writer.write_batch(batch.filter(pc.invert(pc.is_in(prompts, value_set=held_out_questions))))
+    else:
+        train = pa.Table.from_pylist([questions[k] for k in ordered[holdout_size:]], schema=schema)
+        pq.write_table(train, train_path)
     print(
-        f"DAPO: {parquet.metadata.num_rows} rows, {len(conflicts)} conflicting prompts excluded, "
-        f"{len(ordered) - holdout_size} train / {holdout_size} holdout prompts.",
+        f"DAPO: {pq.read_metadata(train_path).num_rows} training rows, {holdout_size} unique holdout prompts.",
         file=sys.stderr,
     )
 
@@ -47,6 +60,7 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--holdout-size", type=int, default=512)
     parser.add_argument("--split-seed", type=int, default=42)
+    parser.add_argument("--keep-train-rows", action="store_true", help="Keep original DAPO row frequencies in training")
     args = parser.parse_args()
     if args.source is None:
         from huggingface_hub import hf_hub_download
@@ -71,11 +85,13 @@ def main():
     root = args.output_dir.resolve()
     root.mkdir(parents=True, exist_ok=True)
     dest = root / f"{source_key}-seed{args.split_seed}-holdout{args.holdout_size}"
+    if args.keep_train_rows:
+        dest = dest.with_name(dest.name + "-original-rows")
     if not dest.exists():
         with tempfile.TemporaryDirectory(dir=root) as tmp:
             staged = Path(tmp) / "split"
             staged.mkdir()
-            prepare_split(source, staged, args.holdout_size, args.split_seed)
+            prepare_split(source, staged, args.holdout_size, args.split_seed, args.keep_train_rows)
             try:
                 staged.rename(dest)
             except OSError:

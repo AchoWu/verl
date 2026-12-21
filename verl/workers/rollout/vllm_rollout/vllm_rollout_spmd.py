@@ -28,6 +28,7 @@ When working with Megatron:
 
 import asyncio
 import getpass
+import hashlib
 import inspect
 import logging
 import os
@@ -228,6 +229,7 @@ class vLLMRollout(BaseRollout):
                 kwargs[k] = config.get(k)
         kwargs["n"] = 1  # already repeat in ray_trainer
         print(f"kwargs: {kwargs}")
+        self.sampling_kwargs = kwargs
         self.sampling_params = SamplingParams(**kwargs)
 
         self.pad_token_id = tokenizer.pad_token_id
@@ -341,9 +343,18 @@ class vLLMRollout(BaseRollout):
 
         # users can customize different sampling_params at different run
         with self.update_sampling_params(**kwargs):
+            sampling_params = self.sampling_params
+            if is_validate and do_sample and self.config.val_kwargs.seed is not None and self.config.val_kwargs.n == 1:
+                # Pair each single-answer evaluation across policies, independent of prior rollout RNG and TP layout.
+                sampling_params = []
+                for request in vllm_inputs:
+                    ids = np.asarray(request["prompt_token_ids"], dtype="<i4")
+                    digest = hashlib.blake2b(ids.tobytes(), digest_size=8).digest()
+                    seed = (int.from_bytes(digest, "little") + self.config.val_kwargs.seed) % (2**63)
+                    sampling_params.append(SamplingParams(**(self.sampling_kwargs | kwargs), seed=seed))
             outputs = self.inference_engine.generate(
                 prompts=vllm_inputs,  # because we have already convert it to prompt token id
-                sampling_params=self.sampling_params,
+                sampling_params=sampling_params,
                 lora_request=lora_requests,
                 use_tqdm=False,
             )
