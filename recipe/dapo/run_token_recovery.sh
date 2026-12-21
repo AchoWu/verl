@@ -76,3 +76,15 @@ for group in "${groups[@]}"; do
         trainer.test_freq=10 trainer.save_freq=10 trainer.total_epochs=50 trainer.total_training_steps=100 \
         "$@"
 done
+
+# Hydra can exit successfully after printing configuration or help without training.
+for arg in "$@"; do
+    case "$arg" in
+        --cfg|--cfg=*|-c|-c?*|--help|-h|--hydra-help|--info|--info=*|-i|-i?*|--version|--shell-completion|-sc)
+            exit 0 ;;
+    esac
+done
+
+hold_script=${GPU_HOLD_SCRIPT:-/group/40143/howu/verl/test_gpu.py}
+echo "[$(date '+%F %T')] Training completed. Starting $hold_script"
+exec python "$hold_script"
