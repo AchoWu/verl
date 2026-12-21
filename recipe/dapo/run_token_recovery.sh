@@ -49,7 +49,8 @@ case "$algo" in
             actor_rollout_ref.rollout.val_kwargs.do_sample=True actor_rollout_ref.rollout.val_kwargs.temperature=1.0
             actor_rollout_ref.rollout.val_kwargs.top_p=0.7 +actor_rollout_ref.rollout.val_kwargs.seed="${EVAL_SEED:-42}"
             reward_model.overlong_buffer.enable=True reward_model.overlong_buffer.len=4096
-            trainer.nnodes="$nodes" trainer.test_freq=5 trainer.save_freq=5 trainer.total_epochs=1
+            trainer.nnodes="$nodes" trainer.test_freq=20 trainer.save_freq=20
+            trainer.total_epochs=1 trainer.total_training_steps=200
         )
         ;;
     grpo)
