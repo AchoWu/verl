@@ -26,3 +26,4 @@ algorithm:
 
 trainer:
   project_name: verl-dapo
+  filter_diagnostics_dir: null # Log acc group counts and save all-wrong examples from underfilled batches.

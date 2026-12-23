@@ -50,6 +50,50 @@ class RayDAPOTrainer(RayPPOTrainer):
     Note that this trainer runs on the driver process on a single CPU/GPU node.
     """
 
+    def _log_acc_filter(self, batch, acc_by_uid, gen_batch, kept_in_step, target, output_dir):
+        all_wrong = []
+        all_correct = mixed = non_binary = 0
+        for uid, acc in acc_by_uid.items():
+            outcomes = set(acc)
+            if outcomes == {0}:
+                all_wrong.append(uid)
+            elif outcomes == {1}:
+                all_correct += 1
+            elif outcomes == {0, 1}:
+                mixed += 1
+            else:
+                non_binary += 1
+
+        print(
+            f"[acc filter] step={self.global_steps} gen_batch={gen_batch} prompts={len(acc_by_uid)} "
+            f"all_correct={all_correct} all_wrong={len(all_wrong)} mixed={mixed} non_binary={non_binary} "
+            f"kept_in_step={kept_in_step}/{target}",
+            flush=True,
+        )
+        if kept_in_step >= target or not all_wrong:
+            return
+
+        # Save one rollout from each of two distinct all-wrong prompts before filtering drops them.
+        uids = batch.non_tensor_batch["uid"]
+        examples = batch[[int(np.flatnonzero(uids == uid)[0]) for uid in all_wrong[:2]]]
+        responses = examples.batch["responses"]
+        masks = compute_response_mask(examples).bool()
+        outputs = [
+            self.tokenizer.decode(ids[mask], skip_special_tokens=True)
+            for ids, mask in zip(responses, masks, strict=True)
+        ]
+        info = examples.non_tensor_batch
+        details = {key: info[key].tolist() for key in ("uid", "acc", "pred") if key in info}
+        details["response_tokens"] = masks.sum(-1).tolist()
+        self._dump_generations(
+            inputs=self.tokenizer.batch_decode(examples.batch["prompts"], skip_special_tokens=True),
+            outputs=outputs,
+            gts=[item.non_tensor_batch.get("reward_model", {}).get("ground_truth") for item in examples],
+            scores=examples.batch["token_level_scores"].sum(-1).tolist(),
+            reward_extra_infos_dict=details,
+            dump_path=os.path.join(output_dir, f"gen_batch_{gen_batch}"),
+        )
+
     def fit(self):
         """
         The training loop of PPO.
@@ -236,6 +280,17 @@ class RayDAPOTrainer(RayPPOTrainer):
                             if std > 0 or len(prompt_uid2metric_vals[uid]) == 1
                         ]
                         num_prompt_in_batch += len(kept_prompt_uids)
+                        prompt_bsz = self.config.data.train_batch_size
+                        diagnostics_dir = self.config.trainer.get("filter_diagnostics_dir")
+                        if metric_name == "acc" and diagnostics_dir:
+                            self._log_acc_filter(
+                                new_batch,
+                                prompt_uid2metric_vals,
+                                num_gen_batches,
+                                num_prompt_in_batch,
+                                prompt_bsz,
+                                diagnostics_dir,
+                            )
 
                         kept_traj_idxs = []
                         for idx, traj_from_prompt_uid in enumerate(new_batch.non_tensor_batch["uid"]):
@@ -245,7 +300,6 @@ class RayDAPOTrainer(RayPPOTrainer):
                         new_batch = new_batch[kept_traj_idxs]
                         batch = new_batch if batch is None else DataProto.concat([batch, new_batch])
 
-                        prompt_bsz = self.config.data.train_batch_size
                         if num_prompt_in_batch < prompt_bsz:
                             print(f"{num_prompt_in_batch=} < {prompt_bsz=}")
                             max_num_gen_batches = self.config.algorithm.filter_groups.max_num_gen_batches
