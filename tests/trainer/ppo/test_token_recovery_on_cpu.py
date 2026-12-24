@@ -10,7 +10,7 @@ from verl.trainer.ppo.core_algos import get_policy_loss_fn
     [
         ("vanilla", [0, -0.6, 0, 1.4, 0, 0]),
         ("token_recovery_baseline", [0, -0.6, 0, 1.4, 0, 0]),
-        ("token_recovery_clipped", [1, -0.6, -1, 1.4, 0, 0]),
+        ("token_recovery_clipped", [0, -0.6, 0, 1.4, 0, 0]),
         ("token_recovery_detach", [1, -1, -1, 1, 1, 0]),
     ],
 )

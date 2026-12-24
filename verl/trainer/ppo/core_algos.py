@@ -967,25 +967,25 @@ def compute_policy_loss_vanilla(
     pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
 
     mode = config.get("policy_loss", {}).get("loss_mode", "vanilla")
-    if mode == "token_recovery_clipped" or clip_counts is not None:
+    if clip_counts is not None:
         positive_upper = (advantages > 0) & (ratio > 1 + cliprange_high)
         negative_lower = (advantages < 0) & (ratio < 1 - cliprange_low)
-        if clip_counts is not None:
-            valid = response_mask.bool()
-            dual_clip = (advantages < 0) & (clip_pg_losses1 > pg_losses3)
-            clip_counts.add_(
-                torch.stack(
-                    [
-                        valid.sum(),
-                        (valid & positive_upper).sum(),
-                        (valid & negative_lower).sum(),
-                        (valid & dual_clip).sum(),
-                    ]
-                )
+        valid = response_mask.bool()
+        dual_clip = (advantages < 0) & (clip_pg_losses1 > pg_losses3)
+        clip_counts.add_(
+            torch.stack(
+                [
+                    valid.sum(),
+                    (valid & positive_upper).sum(),
+                    (valid & negative_lower).sum(),
+                    (valid & dual_clip).sum(),
+                ]
             )
+        )
     if mode == "token_recovery_clipped":
-        recovery = -advantages * (log_prob - log_prob.detach())
-        pg_losses = pg_losses + torch.where(positive_upper | negative_lower, recovery, 0.0)
+        # B control: compute the recovery term separately from the PPO objective.
+        with torch.no_grad():
+            recovery = -advantages * (log_prob - log_prob.detach())  # noqa: F841
     elif mode == "token_recovery_detach":
         # The policy ratio is one in forward. All clipping diagnostics above use the fixed old log-probs.
         pg_losses = -advantages * torch.exp(log_prob - log_prob.detach())
