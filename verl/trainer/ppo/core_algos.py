@@ -881,12 +881,21 @@ def compute_policy_loss(
     return pg_loss, pg_clipfrac, ppo_kl, pg_clipfrac_lower
 
 
-TOKEN_RECOVERY_LOSSES = ("token_recovery_baseline", "token_recovery_clipped", "token_recovery_detach")
+CLIPPED_TOKEN_RECOVERY_MODES = ("token_recovery_positive_only", "token_recovery_negative_only", "token_recovery_both")
+TOKEN_RECOVERY_LOSSES = (
+    "token_recovery_baseline",
+    "token_recovery_clipped",
+    "token_recovery_detach",
+    *CLIPPED_TOKEN_RECOVERY_MODES,
+)
 
 
 @register_policy_loss("token_recovery_baseline")
 @register_policy_loss("token_recovery_clipped")
 @register_policy_loss("token_recovery_detach")
+@register_policy_loss("token_recovery_positive_only")
+@register_policy_loss("token_recovery_negative_only")
+@register_policy_loss("token_recovery_both")
 @register_policy_loss("vanilla")  # type: ignore[arg-type]
 def compute_policy_loss_vanilla(
     old_log_prob: torch.Tensor,
@@ -967,21 +976,31 @@ def compute_policy_loss_vanilla(
     pg_losses = torch.where(advantages < 0, clip_pg_losses2, clip_pg_losses1)
 
     mode = config.get("policy_loss", {}).get("loss_mode", "vanilla")
-    if clip_counts is not None:
+    if clip_counts is not None or mode in CLIPPED_TOKEN_RECOVERY_MODES:
         positive_upper = (advantages > 0) & (ratio > 1 + cliprange_high)
         negative_lower = (advantages < 0) & (ratio < 1 - cliprange_low)
-        valid = response_mask.bool()
-        dual_clip = (advantages < 0) & (clip_pg_losses1 > pg_losses3)
-        clip_counts.add_(
-            torch.stack(
-                [
-                    valid.sum(),
-                    (valid & positive_upper).sum(),
-                    (valid & negative_lower).sum(),
-                    (valid & dual_clip).sum(),
-                ]
+        if clip_counts is not None:
+            valid = response_mask.bool()
+            dual_clip = (advantages < 0) & (clip_pg_losses1 > pg_losses3)
+            clip_counts.add_(
+                torch.stack(
+                    [
+                        valid.sum(),
+                        (valid & positive_upper).sum(),
+                        (valid & negative_lower).sum(),
+                        (valid & dual_clip).sum(),
+                    ]
+                )
             )
-        )
+        if mode in CLIPPED_TOKEN_RECOVERY_MODES:
+            if mode == "token_recovery_positive_only":
+                recover = positive_upper
+            elif mode == "token_recovery_negative_only":
+                recover = negative_lower
+            else:
+                recover = positive_upper | negative_lower
+            recovery = -advantages * (log_prob - log_prob.detach())
+            pg_losses = pg_losses + torch.where(recover, recovery, 0.0)
     if mode == "token_recovery_clipped":
         # B control: compute the recovery term separately from the PPO objective.
         with torch.no_grad():

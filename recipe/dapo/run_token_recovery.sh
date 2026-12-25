@@ -6,15 +6,19 @@ trap '
     echo "[$(date "+%F %T")] Script exiting, start GPU occupation..."
     echo "============================================================"
     python /group/40143/howu/verl/test_gpu.py
-' EXIT INT TERM
+' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 
-# Run all three groups by default. Use all to pass the same Hydra overrides to every group.
+# "all" runs the original A/C/B experiments. "sides" runs the three clipping-side ablations.
 # DAPO_PARQUET and MODEL_PATH may point to existing files on an offline server.
-case "${1:-all}" in
+selection=${1:-all}
+case "$selection" in
     all) groups=(A C B) ;;
-    A|B|C) groups=("$1") ;;
-    *) echo "Usage: $0 [all|A|B|C] [Hydra overrides ...]" >&2; exit 2 ;;
+    sides) groups=(positive_only negative_only both) ;;
+    A|B|C|positive_only|negative_only|both) groups=("$selection") ;;
+    *) echo "Usage: $0 [all|A|B|C|sides|positive_only|negative_only|both] [Hydra overrides ...]" >&2; exit 2 ;;
 esac
 if (( $# )); then shift; fi
 algo=${ALGO:-dapo}
@@ -78,13 +82,21 @@ if [[ -n "${DAPO_PARQUET:-}" ]]; then
     prepare_args+=(--source "$DAPO_PARQUET")
 fi
 split=$(python -m recipe.dapo.prepare_token_recovery_data "${prepare_args[@]}" "${data_options[@]}")
+failed_groups=()
 for group in "${groups[@]}"; do
+    group_options=()
+    name="${profile}-r1-distill-1.5b-${group}-seed${seed}"
     case "$group" in
         A) loss_mode=token_recovery_baseline ;;
         C) loss_mode=token_recovery_detach ;;
         B) loss_mode=token_recovery_clipped ;;
+        positive_only|negative_only|both)
+            loss_mode="token_recovery_${group}"
+            if [[ $algo == dapo ]]; then
+                group_options+=(trainer.filter_diagnostics_dir="$run_root/$name/acc-filter")
+            fi
+            ;;
     esac
-    name="${profile}-r1-distill-1.5b-${group}-seed${seed}"
     echo "Starting $name with data from $split"
     mkdir -p "$run_root/$name"
     # FileLogger opens a new file for each launch, including when resuming a checkpoint.
@@ -116,6 +128,15 @@ for group in "${groups[@]}"; do
         trainer.logger='["console","file"]' trainer.project_name=token-grad-recovery \
         trainer.experiment_name="$name" trainer.default_local_dir="$run_root/$name/checkpoints" \
         trainer.n_gpus_per_node="$gpus" trainer.val_before_train=True \
-        "${options[@]}" \
-        "$@"
+        "${options[@]}" "${group_options[@]}" \
+        "$@" || {
+            status=$?
+            echo "Failed $name (exit $status)" >&2
+            if [[ $selection != sides || $status == 130 || $status == 143 ]]; then exit "$status"; fi
+            failed_groups+=("$group")
+        }
 done
+if (( ${#failed_groups[@]} )); then
+    echo "Failed experiment groups: ${failed_groups[*]}" >&2
+    exit 1
+fi
