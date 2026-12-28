@@ -12,17 +12,19 @@ trap 'exit 143' TERM
 
 
 # "all" runs the original A/C/B experiments. "sides" runs the three clipping-side ablations.
+# "paired" compares A and positive_only with training seed 2 by default.
 # DAPO_PARQUET and MODEL_PATH may point to existing files on an offline server.
 selection=${1:-all}
+seed=${TRAIN_SEED:-1}
 case "$selection" in
     all) groups=(A C B) ;;
     sides) groups=(positive_only negative_only both) ;;
+    paired) groups=(A positive_only); seed=${TRAIN_SEED:-2} ;;
     A|B|C|positive_only|negative_only|both) groups=("$selection") ;;
-    *) echo "Usage: $0 [all|A|B|C|sides|positive_only|negative_only|both] [Hydra overrides ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [all|A|B|C|sides|paired|positive_only|negative_only|both] [Hydra overrides ...]" >&2; exit 2 ;;
 esac
 if (( $# )); then shift; fi
 algo=${ALGO:-dapo}
-seed=${TRAIN_SEED:-1}
 gpus=${NGPUS:-8}
 data_options=()
 profile=$algo
@@ -83,6 +85,7 @@ if [[ -n "${DAPO_PARQUET:-}" ]]; then
 fi
 split=$(python -m recipe.dapo.prepare_token_recovery_data "${prepare_args[@]}" "${data_options[@]}")
 failed_groups=()
+paired_logs=()
 for group in "${groups[@]}"; do
     group_options=()
     name="${profile}-r1-distill-1.5b-${group}-seed${seed}"
@@ -92,16 +95,17 @@ for group in "${groups[@]}"; do
         B) loss_mode=token_recovery_clipped ;;
         positive_only|negative_only|both)
             loss_mode="token_recovery_${group}"
-            if [[ $algo == dapo ]]; then
-                group_options+=(trainer.filter_diagnostics_dir="$run_root/$name/acc-filter")
-            fi
             ;;
     esac
+    if [[ $algo == dapo && ( $selection == paired || $group == positive_only || $group == negative_only || $group == both ) ]]; then
+        group_options+=(trainer.filter_diagnostics_dir="$run_root/$name/acc-filter")
+    fi
     echo "Starting $name with data from $split"
     mkdir -p "$run_root/$name"
     # FileLogger opens a new file for each launch, including when resuming a checkpoint.
     export VERL_FILE_LOGGER_PATH
     VERL_FILE_LOGGER_PATH=$(mktemp "$run_root/$name/metrics-XXXXXXXX.jsonl")
+    if [[ $selection == paired ]]; then paired_logs+=("$VERL_FILE_LOGGER_PATH"); fi
 
     python -m recipe.dapo.main_dapo \
         "data.train_files=['$split/train.parquet']" \
@@ -132,10 +136,15 @@ for group in "${groups[@]}"; do
         "$@" || {
             status=$?
             echo "Failed $name (exit $status)" >&2
-            if [[ $selection != sides || $status == 130 || $status == 143 ]]; then exit "$status"; fi
+            if [[ ( $selection != sides && $selection != paired ) || $status == 130 || $status == 143 ]]; then
+                exit "$status"
+            fi
             failed_groups+=("$group")
         }
 done
+if [[ $selection == paired ]]; then
+    python -m recipe.dapo.summarize_token_recovery_pair "${paired_logs[@]}"
+fi
 if (( ${#failed_groups[@]} )); then
     echo "Failed experiment groups: ${failed_groups[*]}" >&2
     exit 1
