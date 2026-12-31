@@ -13,15 +13,20 @@ trap 'exit 143' TERM
 
 # "all" runs the original A/C/B experiments. "sides" runs the three clipping-side ablations.
 # "paired" compares A and positive_only with training seed 2 by default.
+# "up_dapo" runs the matched UP-DAPO control for seeds 1 and 2, or just TRAIN_SEED if supplied.
 # DAPO_PARQUET and MODEL_PATH may point to existing files on an offline server.
 selection=${1:-all}
-seed=${TRAIN_SEED:-1}
+seeds=("${TRAIN_SEED:-1}")
 case "$selection" in
     all) groups=(A C B) ;;
     sides) groups=(positive_only negative_only both) ;;
-    paired) groups=(A positive_only); seed=${TRAIN_SEED:-2} ;;
+    paired) groups=(A positive_only); seeds=("${TRAIN_SEED:-2}") ;;
+    up_dapo)
+        groups=(up_dapo)
+        if [[ -z ${TRAIN_SEED:-} ]]; then seeds=(1 2); fi
+        ;;
     A|B|C|positive_only|negative_only|both) groups=("$selection") ;;
-    *) echo "Usage: $0 [all|A|B|C|sides|paired|positive_only|negative_only|both] [Hydra overrides ...]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [all|A|B|C|sides|paired|positive_only|negative_only|both|up_dapo] [Hydra overrides ...]" >&2; exit 2 ;;
 esac
 if (( $# )); then shift; fi
 algo=${ALGO:-dapo}
@@ -86,18 +91,21 @@ fi
 split=$(python -m recipe.dapo.prepare_token_recovery_data "${prepare_args[@]}" "${data_options[@]}")
 failed_groups=()
 paired_logs=()
-for group in "${groups[@]}"; do
-    group_options=()
-    name="${profile}-r1-distill-1.5b-${group}-seed${seed}"
+run_group() {
+    local group=$1 seed=$2
+    shift 2
+    local group_options=() loss_mode status
+    local name="${profile}-r1-distill-1.5b-${group}-seed${seed}"
     case "$group" in
         A) loss_mode=token_recovery_baseline ;;
         C) loss_mode=token_recovery_detach ;;
         B) loss_mode=token_recovery_clipped ;;
+        up_dapo) loss_mode=up_dapo ;;
         positive_only|negative_only|both)
             loss_mode="token_recovery_${group}"
             ;;
     esac
-    if [[ $algo == dapo && ( $selection == paired || $group == positive_only || $group == negative_only || $group == both ) ]]; then
+    if [[ $algo == dapo && ( $selection == paired || $group == positive_only || $group == negative_only || $group == both || $group == up_dapo ) ]]; then
         group_options+=(trainer.filter_diagnostics_dir="$run_root/$name/acc-filter")
     fi
     echo "Starting $name with data from $split"
@@ -136,11 +144,24 @@ for group in "${groups[@]}"; do
         "$@" || {
             status=$?
             echo "Failed $name (exit $status)" >&2
-            if [[ ( $selection != sides && $selection != paired ) || $status == 130 || $status == 143 ]]; then
+            if [[ ( $selection != sides && $selection != paired && $selection != up_dapo ) || $status == 130 || $status == 143 ]]; then
                 exit "$status"
             fi
-            failed_groups+=("$group")
+            if [[ $selection == up_dapo ]]; then
+                failed_groups+=("$name")
+            else
+                failed_groups+=("$group")
+            fi
         }
+    if [[ $group == up_dapo ]]; then
+        echo "Validation results for $name"
+        python -m recipe.dapo.summarize_token_recovery_pair --up-dapo "$VERL_FILE_LOGGER_PATH"
+    fi
+}
+for seed in "${seeds[@]}"; do
+    for group in "${groups[@]}"; do
+        run_group "$group" "$seed" "$@"
+    done
 done
 if [[ $selection == paired ]]; then
     python -m recipe.dapo.summarize_token_recovery_pair "${paired_logs[@]}"

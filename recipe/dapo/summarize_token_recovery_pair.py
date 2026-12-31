@@ -1,4 +1,4 @@
-"""Compare the validation checkpoints selected for the A/positive_only experiment."""
+"""Report the validation checkpoints used for token recovery comparisons."""
 
 import argparse
 import json
@@ -48,25 +48,39 @@ def read_accuracy(latest: Path) -> dict[int, float]:
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("baseline", type=Path)
-    parser.add_argument("positive_only", type=Path)
+    parser.add_argument("baseline", type=Path, nargs="?")
+    parser.add_argument("positive_only", type=Path, nargs="?")
+    parser.add_argument("--up-dapo", type=Path, help="Report UP-DAPO alone or alongside A and positive_only.")
     args = parser.parse_args()
-    baseline = read_accuracy(args.baseline)
-    positive = read_accuracy(args.positive_only)
+    groups = {}
+    if args.baseline is not None:
+        if args.positive_only is None:
+            parser.error("supply both A and positive_only logs for a comparison")
+        groups.update(A=read_accuracy(args.baseline), positive_only=read_accuracy(args.positive_only))
+    if args.up_dapo is not None:
+        groups["up_dapo"] = read_accuracy(args.up_dapo)
+    if not groups:
+        parser.error("provide the A and positive_only logs, or --up-dapo LOG")
 
-    print(f"\nPaired validation accuracy (primary step {PRIMARY_STEP}; delta = positive_only minus A)")
-    print(f"{'step':>18} {'A':>10} {'positive_only':>14} {'delta (pp)':>12}")
-    rows = [(str(step), baseline.get(step), positive.get(step)) for step in STEPS]
+    comparison = list(groups)[-2:]
+    if len(comparison) == 2:
+        left, right = comparison
+        print(f"\nPaired validation accuracy (primary step {PRIMARY_STEP}; delta = {right} minus {left})")
+    else:
+        print(f"UP-DAPO validation accuracy (primary step {PRIMARY_STEP})")
+    print(f"{'step':>18}" + "".join(f" {name:>14}" for name in groups) + ("   delta (pp)" if len(groups) > 1 else ""))
+    rows = [(str(step), [group.get(step) for group in groups.values()]) for step in STEPS]
     late_means = [
         mean(group[step] for step in LATE_STEPS) if all(step in group for step in LATE_STEPS) else None
-        for group in (baseline, positive)
+        for group in groups.values()
     ]
-    rows.append(("mean(140,160,180)", *late_means))
-    for label, a, b in rows:
-        delta = f"{100 * (b - a):+.2f}" if a is not None and b is not None else "N/A"
-        a_pct = f"{a:.2%}" if a is not None else "N/A"
-        b_pct = f"{b:.2%}" if b is not None else "N/A"
-        print(f"{label:>18} {a_pct:>10} {b_pct:>14} {delta:>12}")
+    rows.append(("mean(140,160,180)", late_means))
+    for label, values in rows:
+        cells = [f"{v:.2%}" if v is not None else "N/A" for v in values]
+        if len(groups) > 1:
+            a, b = values[-2:]
+            cells.append(f"{100 * (b - a):+.2f}" if a is not None and b is not None else "N/A")
+        print(f"{label:>18}" + "".join(f" {cell:>14}" for cell in cells))
 
 
 if __name__ == "__main__":

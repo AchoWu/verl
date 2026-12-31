@@ -15,6 +15,7 @@ from verl.trainer.ppo.core_algos import get_policy_loss_fn
         ("token_recovery_negative_only", [1, -0.6, 0, 1.4, 0, 0]),
         ("token_recovery_both", [1, -0.6, -1, 1.4, 0, 0]),
         ("token_recovery_detach", [1, -1, -1, 1, 1, 0]),
+        ("up_dapo", [0, -1, -1, 1.4, 0, 0]),
     ],
 )
 @pytest.mark.parametrize("collect_counts", [False, True])
@@ -39,4 +40,6 @@ def test_policy_gradients_and_real_ratio_metrics(mode, derivatives, collect_coun
     assert dual.item() == pytest.approx(1 / 5)
     assert kl.item() == pytest.approx(-ratios.log()[mask.bool()].mean().item())
     expected_tokens = -adv if mode.endswith("detach") else old.new_tensor([[0.8, -0.6, -1.28, 1.4, 10, 0]])
+    if mode == "up_dapo":
+        expected_tokens = torch.where(adv > 0, -adv * current.detach(), expected_tokens)
     assert loss.item() == pytest.approx((expected_tokens * weights * mask).sum().item() / 5)

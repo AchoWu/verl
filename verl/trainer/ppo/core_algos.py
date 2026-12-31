@@ -886,6 +886,7 @@ TOKEN_RECOVERY_LOSSES = (
     "token_recovery_baseline",
     "token_recovery_clipped",
     "token_recovery_detach",
+    "up_dapo",
     *CLIPPED_TOKEN_RECOVERY_MODES,
 )
 
@@ -896,6 +897,7 @@ TOKEN_RECOVERY_LOSSES = (
 @register_policy_loss("token_recovery_positive_only")
 @register_policy_loss("token_recovery_negative_only")
 @register_policy_loss("token_recovery_both")
+@register_policy_loss("up_dapo")
 @register_policy_loss("vanilla")  # type: ignore[arg-type]
 def compute_policy_loss_vanilla(
     old_log_prob: torch.Tensor,
@@ -1008,6 +1010,9 @@ def compute_policy_loss_vanilla(
     elif mode == "token_recovery_detach":
         # The policy ratio is one in forward. All clipping diagnostics above use the fixed old log-probs.
         pg_losses = -advantages * torch.exp(log_prob - log_prob.detach())
+    elif mode == "up_dapo":
+        # UP-DAPO Eq. (14) on all positive advantages; keep the local DAPO dual clip on negatives.
+        pg_losses = torch.where(advantages > 0, -advantages * log_prob, pg_losses)
 
     # Apply rollout importance sampling weights if provided
     if rollout_is_weights is not None:
